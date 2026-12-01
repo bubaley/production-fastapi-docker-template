@@ -3,6 +3,10 @@
 All notable changes to this project are documented in this file.
 It is generated from conventional commits by the release job; do not edit it by hand.
 
+## [0.12.1] - 2026-12-01
+
+### Bug fixes
+- **ci:** create the GitHub Release only after the image is published (3407c6b)
 ## [0.12.0] - 2026-11-17
 
 ### Features
