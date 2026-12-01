@@ -26,7 +26,13 @@ set_image() {
 previous=$(sed -n 's/^APP_IMAGE=//p' .env | tail -n 1)
 
 set_image "$image"
-compose pull --quiet app
+# A failed pull must not leave .env pointing at an image that is not on the server: the next deploy would take it
+# as the previous image to restore.
+if ! compose pull --quiet app; then
+    echo "deploy: cannot pull ${image}; is the server logged in to the registry? (docs/deployment.md#server)" >&2
+    if [ -n "$previous" ]; then set_image "$previous"; fi
+    exit 1
+fi
 if compose up -d --remove-orphans --wait --wait-timeout 300; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) deployed ${image} (previous: ${previous:-none})" >> deploy-history.log
     docker image prune -f > /dev/null || true

@@ -1,5 +1,6 @@
 # One pipeline: changes -> backend / frontend / pre-commit / image -> gate,
-# then on push to main: release -> publish (Yandex CR and/or Docker Hub) -> deploy. See docs/deployment.md.
+# then on push to main: release (tag) -> publish (Yandex CR and/or Docker Hub) -> GitHub Release + deploy.
+# See docs/deployment.md.
 name: CI
 
 on:
@@ -321,7 +322,9 @@ jobs:
   release:
     name: Release
     needs: gate
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # A status function is required: the implicit success() also looks at the gate's own needs, so a path-skipped
+    # backend, frontend or image job would skip the release silently. A red gate still blocks it.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -393,7 +396,6 @@ jobs:
           uvx --from "git-cliff==${GIT_CLIFF_VERSION}" git-cliff --tag "$TAG" --output CHANGELOG.md
           # git-cliff ends the file with a blank line; end-of-file-fixer expects exactly one newline.
           perl -0pi -e 's/\n+\z/\n/' CHANGELOG.md
-          uvx --from "git-cliff==${GIT_CLIFF_VERSION}" git-cliff --tag "$TAG" --unreleased --strip all --output "$RUNNER_TEMP/release-notes.md"
           git diff --stat
       - name: Commit, tag and push
         id: push
@@ -417,12 +419,7 @@ jobs:
             exit 1
           fi
           echo "released=true" >> "$GITHUB_OUTPUT"
-      - name: GitHub Release
-        if: steps.push.outputs.released == 'true'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
+      # The GitHub Release is created by the github-release job, after the image is published.
 
   # One build of the release tag, pushed to every configured registry: Yandex CR (vars.YC_REGISTRY_ID and
   # vars.IMAGE_NAME) and/or Docker Hub (vars.DOCKERHUB_USERNAME). Off until one of them is configured.
@@ -655,6 +652,61 @@ jobs:
             echo "$TAGS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Last step of a release: a GitHub Release appears only once its image is in the registry, so every release on
+  # GitHub has an image to deploy. Without any registry configured, publish is skipped and the release is still
+  # created; when publish fails, it is not (republish the tag to retry: this job then creates the missing release).
+  # curl + jq instead of the gh CLI, so the job also runs on self-hosted runners without gh.
+  github-release:
+    name: GitHub Release
+    needs: [release, publish]
+    if: >-
+      !cancelled() &&
+      (needs.release.outputs.released == 'true' || (github.event_name == 'workflow_dispatch' && inputs.republish != '')) &&
+      (needs.publish.result == 'success' ||
+      (needs.publish.result == 'skipped' && !((vars.YC_REGISTRY_ID != '' && vars.IMAGE_NAME != '') || vars.DOCKERHUB_USERNAME != '')))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.publish.outputs.tag || needs.release.outputs.tag }}
+      IMAGE: ${{ needs.publish.outputs.image }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Create the GitHub Release
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'${TAG}' is not a release tag like v1.4.2"
+            exit 1
+          fi
+          api="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases"
+          headers=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          status=$(curl -sS -o /dev/null -w '%{http_code}' "${headers[@]}" "${api}/tags/${TAG}")
+          if [ "$status" = 200 ]; then
+            echo "::notice title=GitHub Release exists::${TAG} is already released on GitHub."
+            exit 0
+          fi
+          if [ "$status" != 404 ]; then
+            echo "::error::GitHub API answered ${status} for the release ${TAG}"
+            exit 1
+          fi
+          # The release commit holds this version's changelog section; reuse it instead of running git-cliff again.
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v head="## [${TAG#v}]" 'index($0, head) == 1 {found = 1; next} found && /^## \[/ {exit} found' CHANGELOG.md \
+            | sed -e '/./,$!d' > "$notes"
+          if [ -n "$DIGEST" ]; then
+            printf '\n### Image\n\n`%s@%s`\n' "$IMAGE" "$DIGEST" >> "$notes"
+          fi
+          jq -n --arg tag "$TAG" --rawfile body "$notes" '{tag_name: $tag, name: $tag, body: $body}' \
+            | curl -fsS -X POST "${headers[@]}" --data @- "$api" \
+            | jq -r '"Released: \(.html_url)"'
 
   deploy:
     name: Deploy

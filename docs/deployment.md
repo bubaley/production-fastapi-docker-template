@@ -113,7 +113,8 @@ pull_request / push to main
             └─ image       (if any code or infra changed: buildx + GHA cache, nuxt build, compose smoke test, Trivy)
                  └─ gate   (always; the only required check; path-skipped jobs are allowed)
 push to main only:
-  gate ─ release ─ publish (Yandex CR and/or Docker Hub) ─ deploy
+  gate ─ release (tag) ─ publish (Yandex CR and/or Docker Hub) ─┬─ github-release
+                                                               └─ deploy
 ```
 
 - Pull requests run only the jobs their paths need (compared with the base branch). Pushes to `main` compare with the last `vX.Y.Z` tag: everything changed since the last release is checked again, so every release was checked on `main`, while a docs-only push right after a release skips backend, frontend and image. Manual runs and a repository without tags run everything.
@@ -146,15 +147,18 @@ On every push to `main` that passes the gate, the `release` job:
    | only `docs`, `chore`, `ci`, `refactor`, `style`, `test` | no release |
 
 3. Writes the version to `version.json`, regenerates `CHANGELOG.md`, commits `chore(release): vX.Y.Z [skip ci]`, creates an annotated tag and pushes both atomically. If the push loses a race with another merge it skips quietly; any other rejection fails the job. `backend/pyproject.toml` and `frontend/package.json` keep a fixed `0.0.0`: the release commit touches nothing in the Docker build context, so `publish` reuses every cached layer. The running app gets its version from the `APP_VERSION` build argument.
-4. Creates the GitHub Release with that version's changelog section.
+
+The GitHub Release comes last, in the `github-release` job after `publish`: a release on GitHub always has an image in the registry. Its notes are that version's section of `CHANGELOG.md` plus the deployed image digest. Without any registry configured `publish` is skipped and the GitHub Release is still created; when `publish` fails, there is none until the tag is republished. The job uses the REST API through `curl` and `jq`, so it needs no `gh` on the runner.
+
+`release` runs even when path filters skipped backend, frontend or image checks: its condition checks the gate's result explicitly, because the implicit `success()` would also see the skipped jobs behind the gate and skip the release silently.
 
 The release commit carries `[skip ci]`, so it does not start another pipeline. Version files are never edited by hand.
 
 `publish` checks out the tag, builds the image once from the CI build cache and pushes it to every configured registry: Yandex Container Registry as `cr.yandex/<YC_REGISTRY_ID>/<IMAGE_NAME>` and/or [Docker Hub](#docker-hub-and-dokploy) (`DOCKERHUB_USERNAME`). Tags: `X.Y.Z`, `X.Y`, `sha-<short>` and `latest`. Attestations are decided per registry: Yandex CR does not accept attestation manifests (the push fails with `Cannot read manifest data`), so it always gets a plain image; Docker Hub gets SBOM and provenance attestations by default. `ATTESTATIONS` applies to Docker Hub only: `registry` (default), `ghcr` (plain images, an attested copy goes to `ghcr.io/<owner>/<repo>:X.Y.Z`) or `off`. With both registries the job pushes Yandex CR first and Docker Hub second from the same build (a cache hit), so the two digests differ when Docker Hub carries attestations; `deploy` and [Rollback](#rollback) use the Yandex CR digest when it is configured, else the Docker Hub one. The job summary shows each registry's digest and the tags.
 
-*Run workflow* on **CI** with `republish` set to a tag (`v1.4.2`) skips the checks and the release and runs only `publish` for that tag, e.g. after configuring a new registry. Republishing a tag that is not the newest moves neither `latest` nor `X.Y` and does not deploy (use [Rollback](#rollback)).
+*Run workflow* on **CI** with `republish` set to a tag (`v1.4.2`) skips the checks and the release and runs only `publish` (and `github-release`, which creates the GitHub Release if it is missing) for that tag, e.g. after configuring a new registry or a failed push. Republishing a tag that is not the newest moves neither `latest` nor `X.Y` and does not deploy (use [Rollback](#rollback)).
 
-`deploy` runs for the newest release only. It runs [`.github/actions/deploy`](../.github/actions/deploy/action.yml) in the `production` environment (one at a time, never cancelled): it uploads `compose.yaml` to the server over SSH, sets `APP_IMAGE=<image>@<digest>` in the server's `.env` (the Yandex CR image, or the Docker Hub one when that is the only registry), pulls and runs `docker compose up -d --wait`. If the new container does not become healthy within 5 minutes, it restores the previous `APP_IMAGE` and fails. Each deploy is appended to `deploy-history.log` next to the compose file. To deploy elsewhere (Kubernetes, a managed service), replace that action and keep its inputs.
+`deploy` runs for the newest release only. It runs [`.github/actions/deploy`](../.github/actions/deploy/action.yml) in the `production` environment (one at a time, never cancelled): it uploads `compose.yaml` to the server over SSH, sets `APP_IMAGE=<image>@<digest>` in the server's `.env` (the Yandex CR image, or the Docker Hub one when that is the only registry), pulls and runs `docker compose up -d --wait`. If the pull fails or the new container does not become healthy within 5 minutes, it restores the previous `APP_IMAGE` and fails. The SSH key lives in a temporary directory on the runner that is removed after the step. Each deploy is appended to `deploy-history.log` next to the compose file. To deploy elsewhere (Kubernetes, a managed service), replace that action and keep its inputs.
 
 Migrations run when the new container starts, before it serves traffic, while the old container is already stopped: a single-server deploy has a short restart gap. Keep migrations backward compatible with the previous release (expand, then contract in a later release) so the automatic restore and `rollback.yaml` stay safe.
 
@@ -187,7 +191,7 @@ Repository **variables** (Settings → Secrets and variables → Actions → Var
 
 Docker Hub (`DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`, optional `DOCKERHUB_IMAGE` and `DOKPLOY_DEPLOY_WEBHOOK`): see [Docker Hub and Dokploy](#docker-hub-and-dokploy).
 
-Without a registry (`YC_REGISTRY_ID`/`IMAGE_NAME` or `DOCKERHUB_USERNAME`) the pipeline still releases (tag, changelog, GitHub Release) and skips publish and deploy; without `DEPLOY_ENABLED=true` it publishes and skips deploy.
+Without a registry (`YC_REGISTRY_ID`/`IMAGE_NAME` or `DOCKERHUB_USERNAME`) the pipeline still releases (tag, changelog, GitHub Release) and skips publish and deploy; with a registry, the GitHub Release waits for a successful publish; without `DEPLOY_ENABLED=true` it publishes and skips deploy.
 
 ### Branch protection and the release bypass
 
