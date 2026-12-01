@@ -9,7 +9,7 @@
 FROM python:3.15.2-slim-trixie AS python
 FROM node:26.13.1-trixie-slim AS node
 FROM caddy:2.11.9-alpine AS caddy
-FROM ghcr.io/astral-sh/uv:0.13.9 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
 
 # ===== s6-overlay: downloaded and checksum-verified in a throwaway stage =====
 FROM debian:trixie-slim AS s6
